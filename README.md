@@ -39,6 +39,10 @@ The agent is compiled with any JDK 21+, or with the full JDK the Minecraft Launc
 
 Set `MCSPLIT_HOME` (settings folder), `MCSPLIT_FAKE_PADS=pad1.json;pad2.json` (file-driven fake controllers) and `MCSPLIT_STATE_FILE` (the app writes each player's state there). Then drive the games with `tools\pad.py`, for example `python tools\pad.py <dir> 2 cursor 960 248` followed by `python tools\pad.py <dir> 2 tap pad:a`.
 
+## Playing alone with a controller?
+
+For one player, use the original app this one grew out of: **[Minecraft Java Gamepad Controls UNMODDED](https://github.com/Vulpaxy/Minecraft-Java-Gamepad-Controls-UNMODDED)** (MC Controller Mapper). It adds controller support to Minecraft Java with no mods.
+
 ## License and disclaimer
 
 MIT License, see [LICENSE](LICENSE).
