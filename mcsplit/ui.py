@@ -7,10 +7,11 @@ import queue
 import re
 import sys
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import mclaunch
 from . import profiles as P
+from . import skins as SK
 from . import theme as T
 from . import winapi
 from .session import LAYOUTS, Session, tile_rects
@@ -566,6 +567,9 @@ class MainWindow:
         while len(players) < 4:
             n = len(players) + 1
             players.append({"name": f"Player{n}", "device": AUTO, "profile": "Default"})
+        for p in players:
+            p.setdefault("skin", "")            # "" = the game's default skin
+            p.setdefault("skin_model", "wide")  # wide (classic arms) or slim
         a["players"] = players[:4]
 
         P.ensure_default_profile()
@@ -669,7 +673,7 @@ class MainWindow:
         for n in range(1, 5):
             ttk.Radiobutton(top, text=str(n), value=n, variable=self.var_count,
                             command=self._count_changed).pack(side="left", padx=4)
-        for c, t in enumerate(("", "Name", "Controller", "Controls", "", "Status")):
+        for c, t in enumerate(("", "Name", "Skin", "Controller", "Controls", "", "Status")):
             ttk.Label(pf, text=t, style="Head.TLabel").grid(row=1, column=c, sticky="w", padx=3)
         self.prow = {}
         for n in range(1, 5):
@@ -682,22 +686,27 @@ class MainWindow:
             vname = tk.StringVar(value=p["name"])
             en = ttk.Entry(pf, textvariable=vname, width=16)
             en.grid(row=row, column=1, sticky="w", padx=3)
-            en.bind("<FocusOut>", lambda e: self._save_settings())
+            en.bind("<FocusOut>", lambda e: (self._save_settings(), self._send_skins()))
+            bs = ttk.Button(pf, text="Default", width=9, compound="left",
+                            command=lambda n=n: self._skin_menu(n))
+            bs.grid(row=row, column=2, sticky="w", padx=3)
             vdev = tk.StringVar()
-            cd = ttk.Combobox(pf, textvariable=vdev, state="readonly", width=34)
-            cd.grid(row=row, column=2, sticky="w", padx=3)
+            cd = ttk.Combobox(pf, textvariable=vdev, state="readonly", width=30)
+            cd.grid(row=row, column=3, sticky="w", padx=3)
             cd.bind("<<ComboboxSelected>>", lambda e, n=n: self._device_picked(n))
             vprof = tk.StringVar(value=p["profile"])
             cp = ttk.Combobox(pf, textvariable=vprof, state="readonly", width=16)
-            cp.grid(row=row, column=3, sticky="w", padx=3)
+            cp.grid(row=row, column=4, sticky="w", padx=3)
             cp.bind("<<ComboboxSelected>>", lambda e: self.profiles_changed())
             be = ttk.Button(pf, text="Edit…", width=6, command=lambda n=n: self._edit_controls(n))
-            be.grid(row=row, column=4, padx=3)
-            st = ttk.Label(pf, text="", width=30)
-            st.grid(row=row, column=5, sticky="w", padx=3)
-            self.prow[n] = {"name": vname, "dev": vdev, "prof": vprof, "widgets": (en, cd, cp, be),
-                            "status": st, "devcmb": cd, "profcmb": cp}
-        pf.columnconfigure(5, weight=1)
+            be.grid(row=row, column=5, padx=3)
+            st = ttk.Label(pf, text="", width=26)
+            st.grid(row=row, column=6, sticky="w", padx=3)
+            self.prow[n] = {"name": vname, "dev": vdev, "prof": vprof,
+                            "widgets": (en, bs, cd, cp, be), "status": st, "devcmb": cd,
+                            "profcmb": cp, "skinbtn": bs}
+            self._show_skin(n)
+        pf.columnconfigure(6, weight=1)
 
         btns = ttk.Frame(body, style="Dark.TFrame")
         btns.pack(fill="x", pady=(10, 0))
@@ -894,6 +903,79 @@ class MainWindow:
             prof = self._profile(self.prow[n]["prof"].get())
             self.engine.set_player(n, devs[n], copy.deepcopy(prof))
 
+    # ---------------------------------------------------------------- skins
+    def _skin_menu(self, n):
+        p = self.app["players"][n - 1]
+        m = tk.Menu(self.root, tearoff=False)
+        m.add_command(label="Choose skin picture (PNG)…", command=lambda: self._pick_skin(n))
+        m.add_separator()
+        model = tk.StringVar(value=p["skin_model"])
+        m.add_radiobutton(label="Classic arms (Steve)", value="wide", variable=model,
+                          command=lambda: self._set_skin_model(n, "wide"),
+                          state="normal" if p["skin"] else "disabled")
+        m.add_radiobutton(label="Slim arms (Alex)", value="slim", variable=model,
+                          command=lambda: self._set_skin_model(n, "slim"),
+                          state="normal" if p["skin"] else "disabled")
+        m.add_separator()
+        m.add_command(label="Use the default skin", command=lambda: self._set_skin(n, ""),
+                      state="normal" if p["skin"] else "disabled")
+        b = self.prow[n]["skinbtn"]
+        m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    def _pick_skin(self, n):
+        src = filedialog.askopenfilename(parent=self.root, title=f"Skin for player {n}",
+                                         filetypes=[("Minecraft skin", "*.png"), ("All files", "*.*")])
+        if not src:
+            return
+        try:
+            path = SK.import_skin(src, n)
+        except SK.SkinError as e:
+            messagebox.showerror(APP_TITLE, str(e), parent=self.root)
+            return
+        self.app["players"][n - 1]["skin_model"] = "slim" if SK.looks_slim(path) else "wide"
+        self._set_skin(n, path)
+
+    def _set_skin_model(self, n, model):
+        self.app["players"][n - 1]["skin_model"] = model
+        self._set_skin(n, self.app["players"][n - 1]["skin"])
+
+    def _set_skin(self, n, path):
+        self.app["players"][n - 1]["skin"] = path
+        self._save_settings()
+        self._show_skin(n)
+        self._send_skins()
+
+    def _show_skin(self, n):
+        p = self.app["players"][n - 1]
+        b = self.prow[n]["skinbtn"]
+        img = SK.face(p["skin"]) if p["skin"] and os.path.exists(p["skin"]) else None
+        if img:
+            from PIL import ImageTk
+            ph = ImageTk.PhotoImage(img)
+            self.prow[n]["skinimg"] = ph       # keep a reference
+            b.configure(image=ph, text=" Slim" if p["skin_model"] == "slim" else " Classic")
+        else:
+            self.prow[n]["skinimg"] = None
+            b.configure(image="", text="Default")
+
+    def _send_skins(self):
+        """Every game copy learns every player's skin (so player 2 sees player
+        1's skin too). No picked skin = the game's own default."""
+        lines = []
+        for n in range(1, 5):
+            p = self.app["players"][n - 1]
+            name = self.prow[n]["name"].get().strip()
+            if not name:
+                continue
+            if p["skin"] and os.path.exists(p["skin"]):
+                lines.append(f"SKIN {p['skin_model']} {name} {p['skin']}\n")
+            else:
+                lines.append(f"SKIN default {name}\n")
+        for n in range(1, 5):
+            conn = self.engine.server.conn(n)
+            if conn:
+                conn.send("".join(lines))
+
     def _edit_controls(self, n):
         name = self.prow[n]["prof"].get()
         if self.controls:
@@ -1000,8 +1082,8 @@ class MainWindow:
                     self.controls.captured(arg)
             elif ev == "devices":
                 self._devices_changed(arg)
-            elif ev == "agent":
-                pass
+            elif ev == "agent":        # a game copy (re)connected: tell it everyone's skin
+                self._send_skins()
             elif ev == "show":
                 self.root.deiconify()
                 self.root.lift()

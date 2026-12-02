@@ -12,7 +12,11 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 /**
  * MC Splitscreen agent. MC Splitscreen adds it to each copy of Minecraft it
@@ -28,7 +32,10 @@ import java.util.Set;
  *     focused window still turns the camera and doesn't pause;
  *   - lets players 2-4 (offline names) join player 1's world: once player 1
  *     opens the world to LAN, the server stops asking for Mojang sign-in;
- *   - reports back whether a menu is open and where the menu cursor is.
+ *   - reports back whether a menu is open and where the menu cursor is;
+ *   - shows the skins picked in the app (offline players have no skins from
+ *     Mojang's servers): each picked PNG becomes a texture, and that
+ *     player's skin, in every copy, points at it.
  *
  * It changes no game files and transforms no classes: everything is done
  * with reflection on Minecraft's own (unobfuscated, 26.x and later) names.
@@ -57,6 +64,26 @@ public final class Agent {
     private static volatile OutputStream out;
     private static final Set<Integer> heldMods = new HashSet<>();   // modifier scancodes held
     private static volatile boolean lanDone;
+
+    /** Picked skins: lower-case player name -> skin. */
+    private static final Map<String, Skin> skins = new ConcurrentHashMap<>();
+    /** PlayerInfo -> its original skin lookup, for players we gave a skin. */
+    private static final Map<Object, Object> originalLookups = new WeakHashMap<>();
+    private static int skinCounter;
+    private static int stateTicks;
+
+    private static final class Skin {
+        final String path;
+        final boolean slim;
+        Object playerSkin;      // built on the game thread
+        Supplier<Object> lookup;
+        boolean failed;
+
+        Skin(String path, boolean slim) {
+            this.path = path;
+            this.slim = slim;
+        }
+    }
 
     public static void premain(String args, Instrumentation inst) { start(args); }
 
@@ -317,7 +344,9 @@ public final class Agent {
      *    M dx dy                     relative mouse motion
      *    W amount                    wheel (+ = up)
      *    C x y                       put the menu cursor at window coordinates
-     *    J host port                 join that server (player 1's LAN world) */
+     *    J host port                 join that server (player 1's LAN world)
+     *    SKIN model name path        model = slim | wide | default (no path:
+     *                                back to the game's default skin) */
     private static void handle(String line) {
         String[] p = line.trim().split(" ");
         if (p.length == 0) return;
@@ -339,6 +368,12 @@ public final class Agent {
                             throw new RuntimeException(e);
                         }
                     });
+                }
+                case "SKIN" -> {
+                    String[] q = line.trim().split(" ", 4);
+                    String key = q[2].toLowerCase(Locale.ROOT);
+                    if (q[1].equals("default") || q.length < 4) skins.remove(key);
+                    else skins.put(key, new Skin(q[3], q[1].equals("slim")));
                 }
                 case "J" -> {
                     String h = p[1];
@@ -363,6 +398,7 @@ public final class Agent {
             onGameThread(() -> {
                 try {
                     if (autoHost) publishToLan();
+                    if (++stateTicks % 5 == 0) applySkins();
                     if (lanOffline) openLanToOfflinePlayers();
                     if (out == null) return;
                     boolean grabbed = fGrabbed.getBoolean(mouse);
@@ -442,6 +478,84 @@ public final class Agent {
         lanDone = true;
         lanPort = (int) c.getMethod("getPort").invoke(server);
         log("world open to LAN on port " + lanPort + "; offline players can join");
+    }
+
+    /** Give every player in the world the skin picked for them (or put
+     *  back the game's own skin if their pick was cleared). */
+    private static void applySkins() {
+        try {
+            Object conn = mc.getClass().getMethod("getConnection").invoke(mc);
+            if (conn == null) return;
+            Method infoOf = conn.getClass().getMethod("getPlayerInfoIgnoreCase", String.class);
+            Class<?> cInfo = Class.forName("net.minecraft.client.multiplayer.PlayerInfo", true,
+                    mc.getClass().getClassLoader());
+            Field fLookup = field(cInfo, "skinLookup");
+            // players whose skin was cleared: restore the game's lookup
+            synchronized (originalLookups) {
+                for (Object info : originalLookups.keySet().toArray()) {
+                    Method gp = cInfo.getMethod("getProfile");
+                    Object profile = gp.invoke(info);
+                    String name = (String) profile.getClass().getMethod("name").invoke(profile);
+                    Skin s = skins.get(name.toLowerCase(Locale.ROOT));
+                    if (s == null || s.failed) {
+                        fLookup.set(info, originalLookups.remove(info));
+                    }
+                }
+            }
+            for (Map.Entry<String, Skin> e : skins.entrySet()) {
+                Skin s = e.getValue();
+                if (s.failed) continue;
+                Object info = infoOf.invoke(conn, e.getKey());
+                if (info == null) continue;
+                if (s.playerSkin == null) buildSkin(s);
+                if (s.playerSkin == null) continue;
+                Object cur = fLookup.get(info);
+                if (cur != s.lookup) {
+                    synchronized (originalLookups) {
+                        originalLookups.putIfAbsent(info, cur);
+                    }
+                    fLookup.set(info, s.lookup);
+                }
+            }
+        } catch (Exception ex) {
+            log("skin error: " + ex);
+        }
+    }
+
+    /** PNG -> texture -> PlayerSkin. Runs on the game (render) thread. */
+    private static void buildSkin(Skin s) {
+        try {
+            ClassLoader cl = mc.getClass().getClassLoader();
+            Class<?> cImg = Class.forName("com.mojang.blaze3d.platform.NativeImage", true, cl);
+            Class<?> cDyn = Class.forName("net.minecraft.client.renderer.texture.DynamicTexture", true, cl);
+            Class<?> cAbs = Class.forName("net.minecraft.client.renderer.texture.AbstractTexture", true, cl);
+            Class<?> cId = Class.forName("net.minecraft.resources.Identifier", true, cl);
+            Class<?> cTexAsset = Class.forName("net.minecraft.core.ClientAsset$Texture", true, cl);
+            Class<?> cDownloaded = Class.forName("net.minecraft.core.ClientAsset$DownloadedTexture", true, cl);
+            Class<?> cModel = Class.forName("net.minecraft.world.entity.player.PlayerModelType", true, cl);
+            Class<?> cSkin = Class.forName("net.minecraft.world.entity.player.PlayerSkin", true, cl);
+
+            Object img;
+            try (java.io.InputStream in = new java.io.FileInputStream(s.path)) {
+                img = cImg.getMethod("read", java.io.InputStream.class).invoke(null, in);
+            }
+            Supplier<String> label = () -> "MC Splitscreen skin";
+            Object tex = cDyn.getConstructor(Supplier.class, cImg).newInstance(label, img);
+            Object id = cId.getMethod("fromNamespaceAndPath", String.class, String.class)
+                    .invoke(null, "mcsplit", "skins/skin_" + (++skinCounter));
+            Object tm = mc.getClass().getMethod("getTextureManager").invoke(mc);
+            tm.getClass().getMethod("register", cId, cAbs).invoke(tm, id, tex);
+            Object body = cDownloaded.getConstructor(cId, String.class).newInstance(id, "file:" + s.path);
+            Object model = cModel.getMethod("valueOf", String.class).invoke(null, s.slim ? "SLIM" : "WIDE");
+            Object skin = cSkin.getMethod("insecure", cTexAsset, cTexAsset, cTexAsset, cModel)
+                    .invoke(null, body, null, null, model);
+            s.playerSkin = skin;
+            s.lookup = () -> skin;
+            log("loaded skin " + s.path);
+        } catch (Exception ex) {
+            s.failed = true;
+            log("could not load skin " + s.path + ": " + ex);
+        }
     }
 
     private static void send(String s) {
