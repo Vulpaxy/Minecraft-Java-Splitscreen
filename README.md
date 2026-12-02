@@ -2,6 +2,12 @@
 
 Splitscreen for **Minecraft Java Edition** on one PC: up to 4 players, each with their own controller, each in their own part of the screen. No mod loader and no mods folder. It's a separate app from [Minecraft Java Gamepad Controls UNMODDED](https://github.com/Vulpaxy/Minecraft-Java-Gamepad-Controls-UNMODDED) (MC Controller Mapper), and uses the same controller profiles: the first time it runs, it copies the mapper's profiles if it finds any.
 
+## Screenshots
+
+![Two players, top and bottom](assets/screenshots/top-bottom.jpg)
+
+![Two players, side by side](assets/screenshots/side-by-side.jpg)
+
 ## How it works
 
 - **It starts Minecraft itself.** It reads the versions the official Minecraft Launcher has already downloaded (`%APPDATA%\.minecraft`) and starts one copy per player. Each copy gets an offline player name and its own game folder (`%APPDATA%\MCSplitscreen\players\P1..P4`: options, worlds, logs). The first time, each player's options are copied from your normal `options.txt`.
